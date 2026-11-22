@@ -1,0 +1,32 @@
+{
+  "captured_on": "2026-11-22",
+  "platform": "darwin-arm64",
+  "tools": {
+    "git": {
+      "version": "git version 2.50.1 (Apple Git-155)"
+    },
+    "gh": {
+      "version": "gh version 2.100.0 (2026-09-03)"
+    },
+    "git-lfs": {
+      "version": "git-lfs/3.7.1 (GitHub; darwin arm64; go 1.25.3)"
+    },
+    "officecli": {
+      "version": "1.0.160",
+      "install_macos_linux": "https://d.officecli.ai/install.sh",
+      "install_windows": "https://d.officecli.ai/install.ps1",
+      "skill": "skills/officecli"
+    }
+  },
+  "claude_mem": {
+    "source": "https://github.com/thedotmack/claude-mem.git",
+    "source_version": "16.0.0",
+    "marketplace": "claude-mem-local",
+    "enabled_plugin": "claude-mem@claude-mem-local",
+    "legacy_plugin_enabled": false,
+    "memory_backend": "claude-mem",
+    "shared_project": "lanyuanzhe",
+    "source_commit": "c62467ca301c85e809f2f40809b862c23cf47c1a",
+    "source_has_local_modifications": false
+  }
+}

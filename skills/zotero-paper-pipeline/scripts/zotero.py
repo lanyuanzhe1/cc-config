@@ -82,7 +82,9 @@ def call(method, path, body=None, raw=None, ctype="application/json", headers=No
         h["Content-Type"] = ctype
     if headers:
         h.update(headers)
-    req = urllib.request.Request(API + path, data=data, method=method, headers=h)
+    # newer Zotero returns absolute upload URLs (/api/local/uploads/<key>); don't re-prefix those
+    url = path if path.startswith("http") else API + path
+    req = urllib.request.Request(url, data=data, method=method, headers=h)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read()
