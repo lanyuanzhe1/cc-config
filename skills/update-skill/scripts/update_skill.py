@@ -139,6 +139,21 @@ def item(category, iid, label, current="", latest="", status="unknown", action="
     return entry
 
 
+def snapshot_head(path):
+    """marketplace 快照的源 commit：git clone 读 HEAD，归档分发读 .gcs-sha。"""
+    head = git_head(path)
+    if head:
+        return head
+    if not path:
+        return ""
+    marker = Path(path) / ".gcs-sha"
+    try:
+        value = marker.read_text(encoding="utf-8").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+    return value if re.fullmatch(r"[0-9a-f]{7,40}", value) else ""
+
+
 def git_head(path):
     if not path:
         return ""
@@ -263,7 +278,7 @@ def check_claude_plugins():
         meta = meta or {}
         url = repo_url_of(meta.get("source"))
         location = meta.get("installLocation", "")
-        local = git_head(location)
+        local = snapshot_head(location)
         remote = ls_remote(url)
         status = "current" if local and remote and local == remote else ("update" if local and remote else "unknown")
         items.append(item("claude-plugins", "claude-mkt:%s" % name, "marketplace %s" % name,
