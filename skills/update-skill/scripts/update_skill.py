@@ -419,6 +419,110 @@ def check_mcp():
     return items, missing
 
 
+def dir_size_mb(path):
+    total = 0
+    try:
+        for f in Path(path).rglob("*"):
+            if f.is_file() and not f.is_symlink():
+                total += f.stat().st_size
+    except Exception:  # noqa: BLE001
+        pass
+    return round(total / 1e6)
+
+
+def live_symlink_targets():
+    targets = set()
+    for root in (AGENTS_SKILLS, CODEX_SKILLS, CLAUDE_HOME / "skills", HOME / ".cc-switch" / "skills"):
+        if not root.is_dir():
+            continue
+        for entry in root.iterdir():
+            if entry.is_symlink():
+                targets.add(str(Path(os.path.realpath(entry))))
+    return targets
+
+
+def installed_claude_paths():
+    paths = set()
+    try:
+        data = json.loads((CLAUDE_PLUGINS / "installed_plugins.json").read_text(encoding="utf-8"))
+        for records in (data.get("plugins") or {}).values():
+            for record in records:
+                if record.get("installPath"):
+                    paths.add(str(Path(record["installPath"]).resolve()))
+    except Exception:  # noqa: BLE001
+        pass
+    return paths
+
+
+def collect_stale():
+    """旧版本残留：可删的插件缓存版本、旧 CLI release、断链。"""
+    stale = []
+    referenced = installed_claude_paths()
+    live = live_symlink_targets()
+
+    cache = CLAUDE_HOME / "plugins" / "cache"
+    if cache.is_dir():
+        for path in sorted(cache.glob("*/*/*")):
+            if not path.is_dir() or path.is_symlink():
+                continue
+            resolved = str(path.resolve())
+            if resolved in referenced:
+                continue
+            orphaned = (path / ".orphaned_at").exists()
+            has_live_link = any(t.startswith(resolved + os.sep) for t in live)
+            if orphaned and not has_live_link:
+                stale.append({"kind": "旧插件版本", "path": str(path), "mb": dir_size_mb(path),
+                              "deletable": True, "reason": "已标记 orphaned 且无技能链接引用"})
+
+    releases = CODEX_HOME / "packages" / "standalone" / "releases"
+    current = CODEX_HOME / "packages" / "standalone" / "current"
+    if releases.is_dir():
+        current_name = os.path.basename(os.path.realpath(current)) if current.exists() else ""
+        for path in sorted(releases.iterdir()):
+            if not path.is_dir() or path.name == current_name:
+                continue
+            stale.append({"kind": "旧 CLI release", "path": str(path), "mb": dir_size_mb(path),
+                          "deletable": True, "reason": "current 指向 %s" % current_name})
+
+    for root in (AGENTS_SKILLS, CODEX_SKILLS, CLAUDE_HOME / "skills"):
+        if not root.is_dir():
+            continue
+        for entry in root.iterdir():
+            if entry.is_symlink() and not entry.exists():
+                stale.append({"kind": "断链", "path": str(entry), "mb": 0,
+                              "deletable": True, "reason": "指向不存在的目标 %s" % os.readlink(entry)})
+    return stale
+
+
+def prune(dry_run=False):
+    stale = collect_stale()
+    results = []
+    for entry in stale:
+        path = Path(entry["path"])
+        if not entry.get("deletable"):
+            results.append({**entry, "result": "skipped", "message": "仍被引用，未删除"})
+            continue
+        if path.is_symlink():
+            if dry_run:
+                results.append({**entry, "result": "planned", "message": "(dry-run) 删除链接"})
+                continue
+            path.unlink()
+            results.append({**entry, "result": "deleted", "message": "链接已删除"})
+            continue
+        if not path.is_dir():
+            results.append({**entry, "result": "skipped", "message": "已不存在"})
+            continue
+        if dry_run:
+            results.append({**entry, "result": "planned", "message": "(dry-run) 释放约 %d MB" % entry["mb"]})
+            continue
+        shutil.rmtree(path)
+        results.append({**entry, "result": "deleted", "message": "已删除，释放约 %d MB" % entry["mb"]})
+    return {"generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "dry_run": dry_run,
+            "total_mb": sum(e["mb"] for e in stale if e.get("deletable")),
+            "results": results}
+
+
 def collect():
     items = []
     items.extend(check_cli())
@@ -429,12 +533,15 @@ def collect():
     mcp_items, missing = check_mcp()
     items.extend(mcp_items)
 
+    stale = collect_stale()
     health = {
         "codex_config": "missing",
         "claude_settings": "missing",
         "broken_symlinks": broken[:10],
         "broken_symlink_count": len(broken),
         "missing_mcp_commands": missing,
+        "stale_count": len([s for s in stale if s.get("deletable")]),
+        "stale_mb": sum(s["mb"] for s in stale if s.get("deletable")),
     }
     try:
         tomllib.loads(CODEX_CONFIG.read_text(encoding="utf-8"))
@@ -504,6 +611,45 @@ def apply_mcp_pin(entry, dry_run):
     return {"rc": 0, "out": "%s → %s（备份 %s）" % (old, new, backup.name), "changed": True}
 
 
+def repair_skill_links(roots=None, dry_run=False):
+    """插件换版本后，把技能链接改指到现存最新版本目录。
+
+    只处理形如 .../plugins/cache/<publisher>/<plugin>/<version>/skills/<name> 的目标；
+    新版本目录里必须仍有同名 skill，否则不动。
+    """
+    roots = roots or [AGENTS_SKILLS, CODEX_SKILLS, CLAUDE_HOME / "skills"]
+    pattern = re.compile(r"^(?P<base>.*/plugins/cache/[^/]+/[^/]+/)(?P<ver>[^/]+)(?P<rest>/skills/.+)$")
+    fixed = []
+    for root in roots:
+        if not Path(root).is_dir():
+            continue
+        for entry in Path(root).iterdir():
+            if not entry.is_symlink():
+                continue
+            target = os.readlink(entry)
+            match = pattern.match(target)
+            if not match:
+                continue
+            plugin_dir = Path(match.group("base"))
+            rest = match.group("rest").lstrip("/")
+            if not plugin_dir.is_dir():
+                continue
+            candidates = [p for p in plugin_dir.iterdir() if p.is_dir() and (p / rest).exists()]
+            if not candidates:
+                continue
+            newest = max(candidates, key=lambda p: ver_text(p.name))
+            if newest.name == match.group("ver"):
+                continue
+            new_target = str(newest) + match.group("rest")
+            if new_target == target:
+                continue
+            if not dry_run:
+                entry.unlink()
+                entry.symlink_to(new_target)
+            fixed.append((str(entry), target, new_target))
+    return fixed
+
+
 def matches(entry, selection):
     if not selection or "all" in selection:
         return True
@@ -536,6 +682,10 @@ def apply(selection, dry_run=False):
                             "message": "运行时自动更新，无需手动处理"})
             continue
         elif iid.startswith("claude-mkt:"):
+            if refreshed["claude"] and not dry_run:
+                results.append({"id": iid, "label": entry["label"], "result": "unchanged",
+                                "message": "本次已刷新过 marketplace"})
+                continue
             outcome = _do(["claude", "plugin", "marketplace", "update"], 900, dry_run)
             refreshed["claude"] = True
         elif iid.startswith("claude-plugin:"):
@@ -544,6 +694,10 @@ def apply(selection, dry_run=False):
                 refreshed["claude"] = True
             outcome = _do(["claude", "plugin", "update", detail.get("id", "")], 1200, dry_run)
         elif iid.startswith("codex-mkt:"):
+            if refreshed["codex"] and not dry_run:
+                results.append({"id": iid, "label": entry["label"], "result": "unchanged",
+                                "message": "本次已刷新过 marketplace"})
+                continue
             outcome = _do(["codex", "plugin", "marketplace", "upgrade"], 900, dry_run)
             refreshed["codex"] = True
         elif iid.startswith("codex-plugin:"):
@@ -585,6 +739,14 @@ def apply(selection, dry_run=False):
                         "result": "changed" if changed else "unchanged",
                         "message": (first[-1][:200] if first else "ok")})
 
+    fixed = repair_skill_links(dry_run=dry_run)
+    for entry_path, old_target, new_target in fixed:
+        results.append({"id": "link:%s" % os.path.basename(entry_path),
+                        "label": "技能链接 %s" % os.path.basename(entry_path),
+                        "result": "planned" if dry_run else "changed",
+                        "message": "%s → %s" % (os.path.basename(os.path.dirname(old_target)),
+                                                 os.path.basename(os.path.dirname(new_target)))})
+
     return {"generated_at": data["generated_at"], "dry_run": dry_run,
             "selection": sorted(selection or []), "results": results}
 
@@ -624,6 +786,9 @@ def print_check(data):
         print("  ✗ MCP 命令不存在: %s" % missing)
     for link in health["broken_symlinks"]:
         print("  ✗ 断链: %s" % link)
+    if health.get("stale_count"):
+        print("旧版残留: %d 项 / 约 %d MB（python3 %s prune --dry-run 查看）"
+              % (health["stale_count"], health["stale_mb"], Path(__file__)))
 
     summary = data["summary"]
     print("")
@@ -652,6 +817,20 @@ def print_apply(data):
 # ---------------------------------------------------------------- 入口
 
 
+def print_prune(data):
+    print("update-skill 清理旧版残留%s %s" % ("（dry-run）" if data["dry_run"] else "", data["generated_at"]))
+    print("")
+    if not data["results"]:
+        print("  没有可清理的残留")
+    for entry in data["results"]:
+        label = entry["kind"] + " " + entry["path"].replace(str(HOME), "~")
+        print("  %-8s %-64s %s" % (RESULT_CN.get(entry["result"], entry["result"]), label[:64], entry["message"]))
+        if entry.get("reason"):
+            print("           %s" % entry["reason"])
+    print("")
+    print("可回收合计: %d MB" % data["total_mb"])
+
+
 def main(argv):
     parser = argparse.ArgumentParser(prog="update-skill", description="检查/更新本机 agent 配置")
     sub = parser.add_subparsers(dest="command")
@@ -661,6 +840,9 @@ def main(argv):
     apply_p.add_argument("--only", default="all", help="类别或条目 id，逗号分隔；默认 all")
     apply_p.add_argument("--dry-run", action="store_true", help="只打印将执行的命令")
     apply_p.add_argument("--json", action="store_true")
+    prune_p = sub.add_parser("prune", help="清理旧版本残留（插件旧版本、旧 CLI release、断链）")
+    prune_p.add_argument("--dry-run", action="store_true")
+    prune_p.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
     if args.command == "apply":
@@ -670,6 +852,14 @@ def main(argv):
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             print_apply(result)
+        return 0 if all(r["result"] != "failed" for r in result["results"]) else 1
+
+    if args.command == "prune":
+        result = prune(args.dry_run)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print_prune(result)
         return 0 if all(r["result"] != "failed" for r in result["results"]) else 1
 
     data = collect()

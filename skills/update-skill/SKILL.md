@@ -19,7 +19,7 @@ triggers:
 ## 铁律
 
 1. **先检查，再确认，最后才写。** `check` 绝不修改任何文件；没有用户明确同意，不执行 `apply`。
-2. **不删东西。** 不删除 skill、插件、MCP 条目，不清理缓存目录。
+2. **不删正在用的东西。** `apply` 不删除任何 skill、插件、MCP 条目；只有 `prune` 会删旧版本残留和断链，且先给清单。
 3. **只动本 skill 覆盖的范围。** 不改 `AGENTS.md` / `CLAUDE.md`、不改 `~/.codex/config.toml` 里除 MCP 版本号之外的内容、不碰任何密钥。
 4. **失败如实报。** 不把 "无法判断" 说成 "已最新"，不把失败藏进备注。
 
@@ -33,7 +33,20 @@ triggers:
 | `mcp` | `~/.codex/config.toml` 中 `uvx` / `npx` 固定版本号 | PyPI / npm 上的最新版本 | 改 config.toml 里的版本号（先备份再校验） |
 | `cli` | Claude Code（brew cask）、Codex CLI、officecli、Homebrew formulae | brew cask API、npm registry、`brew outdated` | `brew upgrade --cask claude-code`、`codex update`、`brew upgrade` |
 
-**不覆盖**（查到时只说明，不处理）：DSH Desktop 本体与其插件、cc-switch 的 skill 数据库、conda 环境里的 Python 包（如 LLM 环境的 `apple-calendar-mcp`）、`npx ...@latest` 这类跟随最新的 MCP、插件缓存里的 bundled skill。
+**旧版残留清理**（`prune` 子命令）：Claude 插件缓存中已标记 orphaned 且无技能链接引用的旧版本目录、`~/.codex/packages/standalone/releases/` 里 `current` 之外的旧 CLI 版本、skill 根目录的断链。当前版本、仍被引用的版本、废纸篓一律不动。
+
+**不覆盖**（查到时只说明，不处理）：DSH Desktop 本体与其插件、cc-switch 的 skill 数据库与 `skill-backups`、conda 环境里的 Python 包（如 LLM 环境的 `apple-calendar-mcp`）、`npx ...@latest` 这类跟随最新的 MCP、插件缓存里的 bundled skill。
+
+## 安装位置
+
+规范位置是 `~/.agents/skills/update-skill/`（DSH、Codex 都会扫这个根）。要让 Claude Code 等其他工具也能触发，把入口链过去：
+
+```bash
+ln -sfn ~/.agents/skills/update-skill ~/.claude/skills/update-skill   # Claude Code
+ln -sfn ~/.agents/skills/update-skill ~/.codex/skills/update-skill    # Codex
+```
+
+cc-sync 只同步 `~/.agents/skills/`，符号链接不入库，换机器后重跑上面两行即可。
 
 ## 流程
 
@@ -66,11 +79,23 @@ python3 ~/.agents/skills/update-skill/scripts/update_skill.py apply --only mcp -
 
 `--only` 接受类别 id 或条目 id，逗号分隔，默认 `all`。执行时会重新检查一次（拿最新数据），只处理选中的条目。
 
+### 3.5 清理旧版残留（可选，先预演）
+
+插件升级后旧版本会留在缓存里（claude-mem 这类插件一个旧版本能占几百 MB）。先看清单，再决定：
+
+```bash
+python3 ~/.agents/skills/update-skill/scripts/update_skill.py prune --dry-run
+python3 ~/.agents/skills/update-skill/scripts/update_skill.py prune
+```
+
+`prune` 只删三类：orphaned 且无技能链接引用的旧插件版本、`current` 之外的旧 CLI release、断链。`check` 的体检行会显示"旧版残留 N 项 / 约 X MB"作为提示。
+
 ### 4. 收尾
 
 报告每个条目的结果：`已更新` / `计划执行` / `无变化` / `跳过` / `失败`。
 
 - Claude / Codex 的插件与 CLI 更新后，**重启对应会话或应用**才生效。
+- 插件换版本号后，`apply` 结束会自动把 skill 根目录里指向旧版本目录的链接改指到现存最新版本（2026-12 本机 claude-mem 15→17 一次涉及 29 个链接）；新版本里已删掉的 skill 会变成断链，交给 `prune` 清。
 - 只读检查阶段不要提"重启"；有实际改动才提。
 - 若改动涉及插件 / skill / MCP 配置，收尾建议一句：可以跑 `/cc-sync push` 把新状态同步到远程仓库。
 
