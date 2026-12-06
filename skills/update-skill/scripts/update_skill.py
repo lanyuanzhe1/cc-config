@@ -478,11 +478,15 @@ def collect_stale():
     current = CODEX_HOME / "packages" / "standalone" / "current"
     if releases.is_dir():
         current_name = os.path.basename(os.path.realpath(current)) if current.exists() else ""
-        for path in sorted(releases.iterdir()):
-            if not path.is_dir() or path.name == current_name:
+        others = [p for p in releases.iterdir() if p.is_dir() and p.name != current_name]
+        others.sort(key=lambda p: ver_text(p.name), reverse=True)
+        rollback = others[0].name if others else ""  # 保留最近一个旧版用于回滚
+        for path in others:
+            if path.name == rollback:
                 continue
             stale.append({"kind": "旧 CLI release", "path": str(path), "mb": dir_size_mb(path),
-                          "deletable": True, "reason": "current 指向 %s" % current_name})
+                          "deletable": True,
+                          "reason": "current=%s，仅保留最近一个旧版（%s）用于回滚" % (current_name, rollback)})
 
     for root in (AGENTS_SKILLS, CODEX_SKILLS, CLAUDE_HOME / "skills"):
         if not root.is_dir():
@@ -579,6 +583,13 @@ def _do(cmd, timeout, dry_run):
     return {"rc": rc, "out": out, "err": err, "changed": None}
 
 
+def cmd_version(cmd):
+    """命令输出版本号（取第一个 x.y.z）；CLI 自更新后用它判断是否真的有变化。"""
+    _, out, _ = run(cmd, 60)
+    match = re.search(r"\d+\.\d+\.\d+", out)
+    return match.group(0) if match else ""
+
+
 def _changed_hint(text):
     lowered = (text or "").lower()
     if not lowered.strip():
@@ -672,9 +683,15 @@ def apply(selection, dry_run=False):
             continue
 
         if iid == "cli:claude-code":
+            before = cmd_version(["claude", "--version"])
             outcome = _do(["brew", "upgrade", "--cask", "claude-code"], 1800, dry_run)
+            if outcome.get("rc") == 0 and not dry_run:
+                outcome["changed"] = cmd_version(["claude", "--version"]) != before
         elif iid == "cli:codex":
+            before = cmd_version(["codex", "--version"])
             outcome = _do(["codex", "update"], 1200, dry_run)
+            if outcome.get("rc") == 0 and not dry_run:
+                outcome["changed"] = cmd_version(["codex", "--version"]) != before
         elif iid == "cli:brew-formulas":
             outcome = _do(["brew", "upgrade"], 2400, dry_run)
         elif iid == "cli:officecli":
